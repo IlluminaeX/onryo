@@ -1,8 +1,8 @@
-# Yōtei PC
+# Onryō: Ghost of Yōtei PC port
 
 **Coming soon. There is nothing to download or play yet.**
 
-An unofficial, work-in-progress way to play the PS5 game **Ghost of Yōtei** on Windows with AMD graphics cards, using **your own copy** of the game.
+**Onryō** is an unofficial, work-in-progress way to play the PS5 game **Ghost of Yōtei** on Windows with AMD graphics cards, using **your own copy** of the game.
 No game files are included here, and none will be in any release.
 
 ## What it is

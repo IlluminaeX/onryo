@@ -12,7 +12,7 @@ git checkout 8ad69de686d526051de71831237e9adb5e853082
 git submodule update --init --recursive
 git apply --whitespace=nowarn ../engine/amd.patch
 git add -A
-git commit -m "Yotei PC changes"
+git commit -m "Onryo changes"
 cmake -S . -B ../build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DKYTY_BUILD_LAUNCHER=OFF -DKYTY_ENABLE_THINLTO=ON
 cmake --build ../build --target kyty_emulator
 ```

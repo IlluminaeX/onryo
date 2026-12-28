@@ -23,5 +23,5 @@ $a = @('--fullscreen', '--present-mode', 'Mailbox', '--shader-cache', '--readbac
 if ($Overlay) { $a += '--perf-overlay' }
 New-Item -ItemType Directory -Force $logs | Out-Null
 $log = "$logs\play-{0}" -f (Get-Date -Format 'MMdd-HHmmss')
-Write-Host "Starting Ghost of Yotei ($Mode). It is normal that the title shows 'preparing shaders' at first."
+Write-Host "Starting Onryo ($Mode). It is normal that the title shows 'preparing shaders' at first."
 Start-Process "$dir\kyty_emulator.exe" -ArgumentList $a -WorkingDirectory $dir -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
