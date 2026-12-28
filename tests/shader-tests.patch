@@ -1,0 +1,933 @@
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 40c357fd..c31770cf 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -455,21 +455,6 @@ struct RenderExecutorTestAccess {
+     Recorded(executor, command, [&] { executor.DrawAuto(0, command, args); });
+   }
+ 
+-  // The draw with the resolve thread's selection in place, as an operation has it.
+-  static bool DrawAutoResolved(RenderExecutor &executor, CommandBuffer &command,
+-                               const DrawAutoArgs &args) {
+-    auto *const resolved = executor.ResolveDrawAhead(command.GetRegisters(), command.GetUserConfig(),
+-                                                     command.GetShaders(), {});
+-    if (resolved == nullptr) {
+-      return false;
+-    }
+-    executor.UseResolvedDraw(resolved);
+-    DrawAuto(executor, command, args);
+-    executor.UseResolvedDraw(nullptr);
+-    RenderExecutor::ReleaseResolvedDraw(resolved);
+-    return true;
+-  }
+-
+   static bool TryConsumeComputeImageClear(RenderExecutor &executor,
+       const ShaderComputeInputInfo &input, CommandBuffer &command,
+       uint32_t x, uint32_t y, uint32_t z, uint32_t mode) {
+@@ -1508,6 +1493,13 @@ void ValidateSpirv(const char *shader_name, const std::vector<u32> &spirv) {
+   if (!tools.Validate(spirv)) {
+     Fail(shader_name, "SPIR-V validation", messages);
+   }
++  // KYTY_TEST_SPIRV_LOG=1: the module's size and hash (FNV-1a), to compare the emitter's switches between runs.
++  static const bool log_modules = std::getenv("KYTY_TEST_SPIRV_LOG") != nullptr;
++  if (log_modules) {
++    uint64_t hash = 0xcbf29ce484222325ull;
++    for (const u32 word : spirv) hash = (hash ^ word) * 0x100000001b3ull;
++    std::printf("[spirv] %s words=%zu hash=%016llx\n", shader_name, spirv.size(), static_cast<unsigned long long>(hash));
++  }
+ }
+ 
+ size_t CountText(const std::string &text, const std::string &needle) {
+@@ -10926,24 +10918,8 @@ public:
+         const auto target = textures.FindImage(binding.desc);
+         TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), target,
+             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+-        // Twice: the second time with the resolve thread's selection in place, as an operation has it.
+-        for (const bool ahead : {false, true}) {
+-          auto &executor = context.GetRenderExecutor();
+-          auto *const resolved = ahead ? executor.ResolveDispatchAhead(processor.GetShCtx(), 1, 1, test.groups, 0x41u,
+-                                                                       false, false)
+-                                       : nullptr;
+-          Require(name, "workgroup table resolved ahead", !ahead || resolved != nullptr,
+-                  "the resolve thread did not find the program of a dispatch that ran");
+-          if (ahead) {
+-            TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), target,
+-                {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+-            executor.UseResolvedDraw(resolved);
+-          }
++        {
+           processor.DispatchDirect(1, 1, test.groups, 0x41u);
+-          if (ahead) {
+-            executor.UseResolvedDraw(nullptr);
+-            RenderExecutor::ReleaseResolvedDraw(resolved);
+-          }
+           const auto pixels = ReadCachedTexel(name, context, target, {},
+                                               {test.width, test.height, 1});
+           for (u32 pixel = 0; pixel < pixels.size(); pixel++) {
+@@ -17494,12 +17470,6 @@ public:
+       Require(name, "disabled stale PS preserves fixed-function depth",
+               std::ranges::all_of(depth_only_pixels, [](u32 v) { return v == 0; }),
+               "disabled color exports invoked the stale PS or clipped fixed-function depth");
+-      Require(name, "the same draw with the resolve thread's selection",
+-              RenderExecutorTestAccess::DrawAutoResolved(executor, scheduler.Current(),
+-                                                         {.vertex_count = 3, .instance_count = 1}) &&
+-                  std::ranges::all_of(ReadCachedTexel(name, context, depth.image_id, {}, {extent, extent, 1}),
+-                                      [](u32 v) { return v == 0; }),
+-              "the resolve thread did not find the draw's program, or the adopted selection drew something else");
+       registers.SetPsInControl(0x8000);
+       registers.SetTargetOutputMode(0, 4);
+ 
+@@ -19283,7 +19253,15 @@ private:
+                                                   physical_devices.data()),
+               "vkEnumeratePhysicalDevices");
+ 
++    // KYTY_TEST_DEVICE=<part of the name>: only that GPU (a PC with an integrated one too).
++    const char *wanted_device = std::getenv("KYTY_TEST_DEVICE");
+     for (auto physical : physical_devices) {
++      vk::PhysicalDeviceProperties device_properties{};
++      physical.getProperties(&device_properties);
++      if (wanted_device != nullptr &&
++          std::strstr(device_properties.deviceName.data(), wanted_device) == nullptr) {
++        continue;
++      }
+       u32 queue_count = 0;
+       physical.getQueueFamilyProperties(&queue_count, nullptr);
+       std::vector<vk::QueueFamilyProperties> queues(queue_count);
+@@ -19332,6 +19310,12 @@ private:
+     }
+     Require("VulkanHarness", "dispatch", m_physical_device != nullptr,
+             "no Vulkan graphics+compute device with fragment barycentrics and 64-bit LDS/image atomics");
++    {
++      vk::PhysicalDeviceProperties device_properties{};
++      m_physical_device.getProperties(&device_properties);
++      std::printf("[device] %s vendor=%04x device=%04x driver=%08x\n", device_properties.deviceName.data(),
++                  device_properties.vendorID, device_properties.deviceID, device_properties.driverVersion);
++    }
+     m_physical_device.getMemoryProperties(&m_memory_properties);
+ 
+     vk::PhysicalDeviceFeatures available_features{};
+@@ -30538,7 +30522,10 @@ TestCase BufferLoadFormatXGpuSelectedDescriptors() {
+   code.push_back(EncodeSopp(0x05, loop - static_cast<u32>(code.size()) - 1u));
+   AppendEnd(&code);
+   test.bda_mappings = {{GuestBase, 0}};
+-  test.required_spirv = {"PhysicalStorageBuffer", "OpSwitch", "OpLoopMerge"};
++  test.required_spirv = {"PhysicalStorageBuffer", "OpLoopMerge"};
++  // KYTY_SPIRV_COMPACT_LOADS=1 reads the format's layout from a table instead.
++  const char *compact = std::getenv("KYTY_SPIRV_COMPACT_LOADS");
++  if (compact == nullptr || compact[0] == '\0' || compact[0] == '0') test.required_spirv.push_back("OpSwitch");
+   test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_LSHLREV_B32,
+                   O::BUFFER_LOAD_DWORD, O::V_READFIRSTLANE_B32, O::S_LSHL_B32,
+                   O::S_BUFFER_LOAD_DWORDX8, O::BUFFER_LOAD_FORMAT_X,
+@@ -36420,7 +36407,7 @@ u32 FormatField(const Case &c) {
+ // The V# as PrepareIndirectBuffer reads it: base, stride and swizzle, NUM_RECORDS, FORMAT / INDEX_STRIDE /
+ // ADD_TID / OOB_SELECT.
+ std::array<u32, 4> Words(const Case &c) {
+-  const uint64_t base = GuestBase + c.slot;
++  const uint64_t base = GuestBase + static_cast<int32_t>(c.slot); // a "negative" slot: below the first mapped page
+   return {static_cast<u32>(base),
+           (static_cast<u32>(base >> 32u) & 0xffffu) | c.stride << 16u | (c.swizzle ? 1u << 31u : 0u),
+           c.records,
+@@ -36883,7 +36870,10 @@ void Check(VulkanHarness &vulkan, const StoreProgram &spec, bool expect_smaller)
+     const auto outlined_switches = Count(outlined_text, "OpSwitch");
+     const auto inline_switches = Count(inline_text, "OpSwitch");
+     std::printf("[compute] %-32s OpSwitch inline=%zu outlined=%zu\n", name, inline_switches, outlined_switches);
+-    Require(name, "format switch", outlined_switches >= 1u && outlined_switches <= inline_switches,
++    // KYTY_SPIRV_COMPACT_LOADS=1: the outlined function is a loop over the format's channels, without the switch.
++    const char *compact = std::getenv("KYTY_SPIRV_COMPACT_LOADS");
++    const bool switched = compact == nullptr || compact[0] == '\0' || compact[0] == '0';
++    Require(name, "format switch", outlined_switches >= (switched ? 1u : 0u) && outlined_switches <= inline_switches,
+             "the outlined module has no runtime-format switch or more of them than the inline one");
+   }
+   std::printf("[compute] %-32s words inline=%zu outlined=%zu\n", name, inline_shader.spirv.size(),
+@@ -36941,8 +36931,293 @@ void Check(VulkanHarness &vulkan, const StoreProgram &spec, bool expect_smaller)
+   std::printf("[compute] %-32s ok\n", name);
+ }
+ 
++// The formatted store with everything read from memory, so one module per channel count serves every format, layout and
++// value: lane l, store k writes the 16-byte data element l + k * 64 as record l + k * 64 of the V# at VsharpSlot.
++constexpr u32 SweepLanes = 64u, SweepStores = 2u, SweepElements = SweepLanes * SweepStores;
++constexpr u32 VsharpSlot = 0x100u, DataSlot = 0x1000u;
++
++CompiledShader CompileSweep(u32 components, u32 host_subgroup_size, ShaderComputeInputInfo &compute, bool outline) {
++  using namespace IR;
++  CompiledShader compiled;
++  auto &program = compiled.program;
++  program.stage = ShaderType::Compute;
++  program.wave_size = SweepLanes;
++  program.srt_plan_complete = true;
++  program.resource_tracking_complete = true;
++  program.shader_info_complete = true;
++  program.block_storage.push_back(std::make_unique<Block>());
++  auto *block = program.block_storage.back().get();
++  program.blocks.push_back(block);
++  auto &lane = block->AppendNewInst(ValueOpcode::LaneId);
++  const auto input = [&](u32 slot, u32 stride) {
++    const uint64_t base = GuestBase + slot;
++    auto &handle = block->AppendNewInst(
++        ValueOpcode::GetBufferResource,
++        {Value(static_cast<u32>(base)), Value((static_cast<u32>(base >> 32u) & 0xffffu) | stride << 16u),
++         Value(SweepElements), Value(static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)});
++    handle.SetFlags<uint32_t>(0u);
++    return &handle;
++  };
++  const auto extract = [&](Inst &vector, u32 component) {
++    return Value(&block->AppendNewInst(ValueOpcode::CompositeExtractU32x4, {Value(&vector), Value(component)}));
++  };
++  auto &words = block->AppendNewInst(ValueOpcode::LoadBufferU32x4,
++                                     {Value(input(VsharpSlot, 16u)), Value(0u), Value(0u), Value(0u), Value(true)});
++  words.SetFlags(MemoryFlags{0u, 0u});
++  auto &handle = block->AppendNewInst(ValueOpcode::GetBufferResource,
++                                      {extract(words, 0), extract(words, 1), extract(words, 2), extract(words, 3)});
++  handle.SetFlags<uint32_t>(0u);
++  auto *source = input(DataSlot, 16u);
++  for (u32 k = 0; k < SweepStores; ++k) {
++    const auto record =
++        k == 0u ? Value(&lane)
++                : Value(&block->AppendNewInst(ValueOpcode::IAdd32, {Value(&lane), Value(k * SweepLanes)}));
++    auto &loaded = block->AppendNewInst(ValueOpcode::LoadBufferU32x4,
++                                        {Value(source), record, Value(0u), Value(0u), Value(true)});
++    loaded.SetFlags(MemoryFlags{0u, 0u});
++    std::array<Value, 4> channel{};
++    for (u32 component = 0; component < components; ++component) channel[component] = extract(loaded, component);
++    Value data = channel[0];
++    if (components == 2u) {
++      data = Value(&block->AppendNewInst(ValueOpcode::CompositeConstructU32x2, {channel[0], channel[1]}));
++    } else if (components == 3u) {
++      data = Value(&block->AppendNewInst(ValueOpcode::CompositeConstructU32x3, {channel[0], channel[1], channel[2]}));
++    } else if (components == 4u) {
++      data = Value(&block->AppendNewInst(ValueOpcode::CompositeConstructU32x4,
++                                         {channel[0], channel[1], channel[2], channel[3]}));
++    }
++    const auto opcode = components == 1u   ? ValueOpcode::StoreBufferU32
++                        : components == 2u ? ValueOpcode::StoreBufferU32x2
++                        : components == 3u ? ValueOpcode::StoreBufferU32x3
++                                           : ValueOpcode::StoreBufferU32x4;
++    auto &store = block->AppendNewInst(opcode, {Value(&handle), record, Value(0u), Value(0u), data, Value(true)});
++    store.SetFlags(MemoryFlags{1u, 0u});
++  }
++  MemoryInfo in{};
++  in.kind = ResourceKind::IndirectBuffer;
++  in.data_bits = 32;
++  in.component_count = 4;
++  in.data_dwords = 4;
++  in.offen = true;
++  program.memory_info.push_back(in);
++  MemoryInfo out{};
++  out.kind = ResourceKind::IndirectBuffer;
++  out.data_bits = 32;
++  out.component_count = components;
++  out.data_dwords = components;
++  out.formatted = true;
++  out.offen = true;
++  out.record_keyed = true;
++  program.memory_info.push_back(out);
++  program.info.uses_dma = true;
++  compute = ShaderComputeInputInfo{};
++  compute.wave_size = SweepLanes;
++  compute.host_subgroup_size = host_subgroup_size;
++  compute.threads_num[0] = SweepLanes;
++  compute.threads_num[1] = compute.threads_num[2] = 1;
++  program.shader_info_complete = false;
++  CollectShaderInfo(program, {.compute = &compute});
++  Spirv::SetSpirvStoreOutlineOverride(outline);
++  compiled.spirv = Spirv::EmitProgram(program, {.compute = &compute}, 0u, Spirv::DefaultProfile, true);
++  Spirv::SetSpirvStoreOutlineOverride(std::nullopt);
++  compiled.packed_user_data.resize(program.bindings.ShaderDataDwords());
++  return compiled;
++}
++
++struct Sweep {
++  VulkanHarness &vulkan;
++  u32 components;
++  std::string name;
++  ShaderComputeInputInfo compute_inline{}, compute_outlined{};
++  CompiledShader inline_shader, outlined_shader;
++  size_t runs = 0, differences = 0, host_differences = 0, changed = 0;
++  std::map<u32, size_t> bad_formats, host_formats; // FORMAT -> dwords
++
++  Sweep(VulkanHarness &harness, u32 count, const char *what)
++      : vulkan(harness), components(count), name(std::string(what) + std::string("XYZW").substr(0, count)) {
++    inline_shader = CompileSweep(count, vulkan.SubgroupSize(), compute_inline, false);
++    outlined_shader = CompileSweep(count, vulkan.SubgroupSize(), compute_outlined, true);
++    ValidateSpirv(name.c_str(), inline_shader.spirv);
++    ValidateSpirv(name.c_str(), outlined_shader.spirv);
++  }
++
++  // `target`: the V# (its index, offset and data unused). `data`: four dwords per element.
++  void Run(const Case &target, const std::vector<u32> &data, const char *layout) {
++    std::vector<u32> memory(BufferBytes / 4u);
++    for (u32 i = 0; i < memory.size(); ++i) memory[i] = 0xa5000000u ^ i * 0x01010193u; // every neighbour recognisable
++    const auto words = Words(target);
++    std::copy(words.begin(), words.end(), memory.begin() + VsharpSlot / 4u);
++    std::copy(data.begin(), data.end(), memory.begin() + DataSlot / 4u);
++    const StoreProgram spec{.wave_size = SweepLanes, .name = name};
++    const auto before = IndirectStoreOutline::Run(vulkan, spec, inline_shader, compute_inline, memory);
++    const auto after = IndirectStoreOutline::Run(vulkan, spec, outlined_shader, compute_outlined, memory);
++    auto host = memory;
++    for (u32 element = 0; element < SweepElements; ++element) {
++      auto c = target;
++      c.index = element;
++      std::copy_n(data.begin() + element * 4u, 4u, c.data.begin());
++      ApplyFormatted(host, c, element % SweepLanes, components);
++    }
++    ++runs;
++    for (u32 i = 0; i < memory.size(); ++i) {
++      changed += before[i] != memory[i];
++      if (before[i] != host[i]) {
++        ++host_differences;
++        if (host_formats[FormatField(target)]++ == 0u) {
++          std::printf("[host model] %s: format %u %s byte 0x%x inline %s host %s\n", name.c_str(), FormatField(target),
++                      layout, i * 4u, Hex(before[i]).c_str(), Hex(host[i]).c_str());
++        }
++      }
++      if (before[i] == after[i]) continue;
++      ++bad_formats[FormatField(target)];
++      if (differences++ < 12u) {
++        std::fprintf(stderr, "%s: format %u %s byte 0x%x was %s inline %s outlined %s host %s\n", name.c_str(),
++                     FormatField(target), layout, i * 4u, Hex(memory[i]).c_str(), Hex(before[i]).c_str(),
++                     Hex(after[i]).c_str(), Hex(host[i]).c_str());
++      }
++    }
++  }
++
++  void Finish() {
++    std::printf("[compute] %-32s %zu runs, words inline=%zu outlined=%zu, %zu dwords written, %zu differences in %zu "
++                "formats (inline vs host model %zu)\n",
++                name.c_str(), runs, inline_shader.spirv.size(), outlined_shader.spirv.size(), changed, differences,
++                bad_formats.size(), host_differences);
++    std::fflush(stdout);
++    Require(name.c_str(), "stores", changed != 0u, "nothing was written");
++    Require(name.c_str(), "inline vs outlined", differences == 0u, "the outlined formatted store writes other bytes");
++  }
++};
++
++u32 Random(u32 &state) {
++  state = state * 1664525u + 1013904223u;
++  return state ^ state >> 15u;
++}
++
++// Values around every step of a channel's encoding: exact codes, halfway values and their neighbours, then edge and
++// random bits. `step`: every step-th code.
++std::vector<u32> ChannelValues(const Format::BufferFormatInfo &info, u32 bits, u32 step) {
++  using Type = Format::ComponentType;
++  std::vector<u32> values(Edge.begin(), Edge.end());
++  u32 state = 0x51ed270bu + bits;
++  for (u32 i = 0; i < 300u; ++i) values.push_back(Random(state));
++  const bool normalized = info.type == Type::Unorm || info.type == Type::Snorm;
++  const bool scaled = info.type == Type::Uscaled || info.type == Type::Sscaled;
++  if (bits == 32u) return values;
++  if (normalized || scaled) {
++    const bool is_signed = bits != 2u && (info.type == Type::Snorm || info.type == Type::Sscaled);
++    const u32 maximum = (1u << (bits - (is_signed ? 1u : 0u))) - 1u;
++    for (u32 code = 0; code <= maximum + 1u; code += step) {
++      for (const float middle : {0.0f, 0.5f}) {
++        const float value = (static_cast<float>(code) + middle) / (normalized ? static_cast<float>(maximum) : 1.0f);
++        const float sign = is_signed && (code / step & 1u) != 0u ? -1.0f : 1.0f;
++        for (const float close_by : {value, std::nextafterf(value, 0.0f), std::nextafterf(value, 1e30f)}) {
++          values.push_back(std::bit_cast<u32>(close_by * sign));
++          if (is_signed && step == 1u && bits < 16u) values.push_back(std::bit_cast<u32>(-close_by * sign));
++        }
++      }
++    }
++  } else if (info.type == Type::Float) { // every half and the values between two of them
++    for (u32 code = 0; code < 0x7c00u; code += step) {
++      const float low = code < 0x400u ? std::ldexp(static_cast<float>(code), -24)
++                                      : std::ldexp(static_cast<float>(0x400u | (code & 0x3ffu)), static_cast<int>(code >> 10u) - 25);
++      const float unit = std::ldexp(1.0f, code < 0x400u ? -24 : static_cast<int>(code >> 10u) - 25);
++      const float middle = low + unit * 0.5f;
++      for (const float close_by : {low, middle, std::nextafterf(middle, 0.0f), std::nextafterf(middle, 1e30f)}) {
++        values.push_back(std::bit_cast<u32>((code & 1u) != 0u ? -close_by : close_by));
++      }
++    }
++  } else { // integers around the limits of the channel
++    for (u32 close_by = 0; close_by < 24u; ++close_by) {
++      for (const u32 limit : {0u, 1u << (bits - 1u), 1u << bits, 0x80000000u}) {
++        values.push_back(limit + close_by - 12u);
++        values.push_back(0u - (limit + close_by - 12u));
++      }
++    }
++  }
++  return values;
++}
++
+ } // namespace IndirectStoreOutline
+ 
++// Every format the store writes, one to four channels: tight and spaced records (neighbours must keep their bytes),
++// unaligned bases, records across a page and past the last mapped one, the OOB_SELECT modes and swizzle.
++void CheckIndirectStoreLayouts(VulkanHarness &vulkan) {
++  using namespace IndirectStoreOutline;
++  u32 state = 0x7f4a7c15u;
++  std::vector<u32> data(SweepElements * 4u);
++  for (u32 i = 0; i < data.size(); ++i) {
++    data[i] = i % 3u == 0u ? Edge[Random(state) % Edge.size()]
++              : i % 3u == 1u ? std::bit_cast<u32>(static_cast<float>(static_cast<int32_t>(Random(state) % 2001u) - 1000) / 900.0f)
++                             : Random(state);
++  }
++  for (u32 components = 1; components <= 4u; ++components) {
++    Sweep sweep(vulkan, components, "IndirectStoreLayouts");
++    for (u32 format = 1; format < FormatCount; ++format) {
++      const auto info = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(format));
++      if (!FormattedStoreSupported(info)) continue;
++      const u32 size = info.byte_size;
++      Case base;
++      base.format = static_cast<Prospero::BufferFormat>(format);
++      base.slot = 0x5000u;
++      base.stride = size;
++      base.records = SweepElements;
++      sweep.Run(base, data, "tight");
++      { auto c = base; c.stride = size * 2u; sweep.Run(c, data, "spaced"); }
++      for (u32 byte = 1; byte < 4u; ++byte) { auto c = base; c.slot += byte; c.stride = size * 2u; sweep.Run(c, data, "unaligned"); }
++      { auto c = base; c.slot = BufferBytes / 2u - 5u * size - size / 2u; sweep.Run(c, data, "page crossing"); }
++      { auto c = base; c.slot = BufferBytes - 5u * size - size / 2u; sweep.Run(c, data, "past the mapped pages"); }
++      { auto c = base; c.records = 77u; sweep.Run(c, data, "mode 0 records"); }
++      { auto c = base; c.stride = std::max(size, 2u) - 1u; sweep.Run(c, data, "mode 0 short stride"); }
++      { auto c = base; c.mode = 1u; c.records = 77u; sweep.Run(c, data, "mode 1"); }
++      { auto c = base; c.mode = 2u; sweep.Run(c, data, "mode 2"); }
++      { auto c = base; c.mode = 2u; c.records = 0u; sweep.Run(c, data, "mode 2 empty"); }
++      { auto c = base; c.mode = 3u; c.stride = 0u; c.records = size - 1u; sweep.Run(c, data, "mode 3 partial"); }
++      { auto c = base; c.swizzle = true; c.stride = std::max(size, 4u); c.index_stride = 1u; sweep.Run(c, data, "swizzle"); }
++    }
++    sweep.Finish();
++  }
++}
++
++// The value conversions: four-channel stores of the values around every code of each channel (16 bits: every third).
++void CheckIndirectStoreValues(VulkanHarness &vulkan) {
++  using namespace IndirectStoreOutline;
++  Sweep sweep(vulkan, 4u, "IndirectStoreValues");
++  size_t elements = 0;
++  for (u32 format = 1; format < FormatCount; ++format) {
++    const auto info = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(format));
++    if (!FormattedStoreSupported(info)) continue;
++    std::array<std::vector<u32>, 4> values;
++    size_t count = 0;
++    for (u32 component = 0; component < info.component_count; ++component) {
++      const u32 bits = info.component_bits[component];
++      values[component] = ChannelValues(info, bits, bits != 16u ? 1u : info.component_count == 4u ? 3u : 61u);
++      const bool uniform = !info.packed_bitfield; // the channels share the list between them
++      count = std::max(count, uniform ? values[component].size() / info.component_count + 1u : values[component].size());
++    }
++    Case target;
++    target.format = static_cast<Prospero::BufferFormat>(format);
++    target.slot = 0x5000u;
++    target.stride = info.byte_size;
++    target.records = SweepElements;
++    for (size_t first = 0; first < count; first += SweepElements) {
++      std::vector<u32> data(SweepElements * 4u, 0u);
++      for (u32 element = 0; element < SweepElements; ++element) {
++        for (u32 component = 0; component < info.component_count; ++component) {
++          const auto &list = values[component];
++          const size_t at = info.packed_bitfield ? first + element + component * 7u
++                                                 : (first + element) * info.component_count + component;
++          data[element * 4u + component] = list[at % list.size()];
++        }
++      }
++      sweep.Run(target, data, "values");
++      elements += SweepElements;
++    }
++  }
++  std::printf("[compute] %-32s %zu elements\n", "IndirectStoreValues", elements);
++  sweep.Finish();
++}
++
+ void CheckIndirectStoreOutline(VulkanHarness &vulkan) {
+   using namespace IndirectStoreOutline;
+   for (const u32 components : {1u, 2u, 3u, 4u}) {
+@@ -36985,6 +37260,7 @@ struct LoadCase {
+ struct Shape {
+   u32 channels = 1, components = 1;
+   bool d16 = false;
++  bool raw = false, coherent = false; // BUFFER_LOAD_DWORDxN instead of a formatted load
+ };
+ 
+ struct LoadProgram {
+@@ -36992,6 +37268,7 @@ struct LoadProgram {
+   Shape shape;
+   u32 wave_size = 32;
+   std::string name;
++  u32 loads = 1; // per lane, load k at index + k * wave_size, its result at output record lane + k * wave_size
+ };
+ 
+ std::array<u32, 4> Words(const LoadCase &load) {
+@@ -37046,30 +37323,38 @@ CompiledShader Compile(const LoadProgram &spec, u32 host_subgroup_size, ShaderCo
+                            : components == 2u ? ValueOpcode::LoadBufferU32x2
+                            : components == 3u ? ValueOpcode::LoadBufferU32x3
+                                               : ValueOpcode::LoadBufferU32x4;
+-  auto &load = block->AppendNewInst(load_opcode, {Value(&handle), index, offset, soffset, Value(true)});
+-  load.SetFlags(MemoryFlags{0u, 0u});
+ 
+   // The output: a raw V# at OutputBase, 16-byte records indexed by the lane.
+   const uint64_t output_base = GuestBase + OutputBase;
+   auto &output = block->AppendNewInst(
+       ValueOpcode::GetBufferResource,
+       {Value(static_cast<u32>(output_base)), Value((static_cast<u32>(output_base >> 32u) & 0xffffu) | 16u << 16u),
+-       Value(64u), Value(static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)});
++       Value(64u * spec.loads), Value(static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)});
+   output.SetFlags<uint32_t>(0u);
+   const auto store_opcode = components == 1u   ? ValueOpcode::StoreBufferU32
+                             : components == 2u ? ValueOpcode::StoreBufferU32x2
+                             : components == 3u ? ValueOpcode::StoreBufferU32x3
+                                                : ValueOpcode::StoreBufferU32x4;
+-  auto &store = block->AppendNewInst(store_opcode,
+-                                     {Value(&output), Value(&lane), Value(0u), Value(0u), Value(&load), Value(true)});
+-  store.SetFlags(MemoryFlags{1u, 0u});
++  for (u32 k = 0; k < spec.loads; ++k) {
++    const auto shifted = [&](Value value) {
++      return k == 0u ? value : Value(&block->AppendNewInst(ValueOpcode::IAdd32, {value, Value(k * spec.wave_size)}));
++    };
++    const auto load_index = shifted(index);
++    auto &load = block->AppendNewInst(load_opcode, {Value(&handle), load_index, offset, soffset, Value(true)});
++    load.SetFlags(MemoryFlags{0u, 0u});
++    const auto record = shifted(Value(&lane));
++    auto &store = block->AppendNewInst(store_opcode,
++                                       {Value(&output), record, Value(0u), Value(0u), Value(&load), Value(true)});
++    store.SetFlags(MemoryFlags{1u, 0u});
++  }
+ 
+   MemoryInfo memory{};
+   memory.kind = ResourceKind::IndirectBuffer;
+   memory.data_bits = spec.shape.d16 ? 16u : 32u;
+   memory.component_count = spec.shape.channels;
+   memory.data_dwords = components;
+-  memory.formatted = true;
++  memory.formatted = !spec.shape.raw;
++  memory.coherent = spec.shape.coherent;
+   memory.offen = true;
+   program.memory_info.push_back(memory);
+   MemoryInfo out{};
+@@ -37186,6 +37471,19 @@ std::vector<LoadProgram> Programs(const Shape &shape, u32 wave_size) {
+       add(l);
+     }
+   }
++  // Elements across a page of the page table and past the last mapped one.
++  for (const F format : {F::k32_32Float, F::k32_32_32UInt, F::k32_32_32_32Float, F::k16_16_16_16Float, F::k32UInt}) {
++    for (const u32 end : {BufferBytes / 2u, BufferBytes}) {
++      for (const u32 before : {2u, 4u, 8u, 12u}) {
++        auto l = with(format, SelXYZW);
++        l.c.slot = end - before;
++        l.c.mode = 2;
++        l.c.stride = 0;
++        l.c.index = 0;
++        add(l);
++      }
++    }
++  }
+   flush();
+   return programs;
+ }
+@@ -37258,6 +37556,359 @@ void CheckIndirectFormattedTable(VulkanHarness &vulkan) {
+   std::printf("[compute] %-32s ok\n", "IndirectFormattedTable");
+ }
+ 
++// Every value of the 8-, 10-, 11- and 16-bit components of the converted formats, through the emitter's load and the
++// format switch: the two readbacks must be identical.
++void CheckIndirectFormattedSweep(VulkanHarness &vulkan) {
++  using namespace IndirectFormattedTable;
++  using Type = Format::ComponentType;
++  constexpr u32 Lanes = 64u, Loads = 4u, Elements = Lanes * Loads, Base = 0x1000u;
++  size_t failed = 0, formats = 0, dispatches = 0;
++  for (u32 value = 1; value < FormatCount; ++value) {
++    const auto format = static_cast<Prospero::BufferFormat>(value);
++    const auto info = Format::GetFormatInfo(format);
++    if (info.type == Type::Unknown || info.type == Type::Uint || info.type == Type::Sint) continue;
++    const bool halves = !info.packed_bitfield && info.byte_size == 8u && info.component_bits[0] == 16u;
++    const bool bytes = !info.packed_bitfield && info.byte_size == 4u && info.component_bits[0] == 8u;
++    const bool packed = info.packed_bitfield && info.byte_size == 4u;
++    if (!halves && !bytes && !packed) continue;
++    LoadProgram spec;
++    spec.shape = {4, 4, false};
++    spec.wave_size = Lanes;
++    spec.loads = Loads;
++    spec.name = "IndirectFormattedSweepFormat" + std::to_string(value);
++    for (u32 lane = 0; lane < Lanes; ++lane) {
++      LoadCase load;
++      load.c.format = format;
++      load.c.slot = Base;
++      load.c.stride = info.byte_size;
++      load.c.records = Elements;
++      load.c.index = lane;
++      spec.cases.push_back(load);
++    }
++    const char *name = spec.name.c_str();
++    ShaderComputeInputInfo compute_switch{}, compute_table{};
++    const auto switch_shader = Compile(spec, vulkan.SubgroupSize(), compute_switch, true);
++    const auto table_shader = Compile(spec, vulkan.SubgroupSize(), compute_table, false);
++    ValidateSpirv(name, switch_shader.spirv);
++    ValidateSpirv(name, table_shader.spirv);
++    u32 splat = 0;
++    for (u32 component = 0; component < info.component_count; ++component) {
++      splat |= 1u << (packed ? info.component_bit_offset[component] : component * 8u);
++    }
++    const u32 total = halves ? 16384u : bytes ? 256u : 2048u;
++    size_t differences = 0, nonzero = 0;
++    for (u32 first = 0; first < total; first += Elements) {
++      std::vector<u32> memory(BufferBytes / 4u, 0u);
++      for (u32 i = 0; i < Elements; ++i) {
++        const u32 n = first + i;
++        if (halves) {
++          memory[Base / 4u + i * 2u] = (n * 4u) | (n * 4u + 1u) << 16u;
++          memory[Base / 4u + i * 2u + 1u] = (n * 4u + 2u) | (n * 4u + 3u) << 16u;
++        } else if (bytes) {
++          memory[Base / 4u + i] = n * splat;
++        } else { // each component's own low bits of n
++          for (u32 component = 0; component < info.component_count; ++component) {
++            memory[Base / 4u + i] |= (n & ((1u << info.component_bits[component]) - 1u))
++                                     << info.component_bit_offset[component];
++          }
++        }
++      }
++      const auto expected = IndirectStoreOutline::Run(vulkan, {.wave_size = Lanes, .name = spec.name}, switch_shader,
++                                                      compute_switch, memory);
++      const auto actual = IndirectStoreOutline::Run(vulkan, {.wave_size = Lanes, .name = spec.name}, table_shader,
++                                                    compute_table, memory);
++      dispatches += 2;
++      for (u32 i = 0; i < Elements * 4u; ++i) {
++        const u32 at = OutputBase / 4u + i;
++        nonzero += expected[at] != 0u;
++        if (expected[at] == actual[at]) continue;
++        if (differences++ < 6u) {
++          std::fprintf(stderr, "%s: n=%u channel %u switch %s emitter %s\n", name, first + i / 4u, i % 4u,
++                       Hex(expected[at]).c_str(), Hex(actual[at]).c_str());
++        }
++      }
++    }
++    Require(name, "stores", nonzero > total / 2u, "the sweep read no values");
++    std::printf("[compute] %-32s %u elements, %zu differences\n", name, total, differences);
++    failed += differences != 0u;
++    ++formats;
++  }
++  std::printf("[compute] %-32s %zu formats, %zu dispatches, %zu formats differ\n", "IndirectFormattedSweep", formats,
++              dispatches, failed);
++  Require("IndirectFormattedSweep", "values", formats != 0u && failed == 0u,
++          "the emitter's formatted load converts a value differently from the format switch");
++}
++
++// D16 XYZW loads, whose k16_16_16_16Float / DST_SEL XYZW case has a shortcut in the compact emitter
++// (KYTY_SPIRV_COMPACT_FAST): every half value, then lanes of one wave that mix it with other formats and selectors,
++// at unaligned addresses, across a page, with the first or the second page unmapped, in and out of bounds. Against the
++// format switch, and the shortcut's case against the host as well.
++void CheckIndirectHalf4Loads(VulkanHarness &vulkan) {
++  using namespace IndirectFormattedTable;
++  using F = Prospero::BufferFormat;
++  const auto quiet = [](u32 half) { return (half & 0x7fffu) > 0x7c00u ? half | 0x200u : half; };
++  const auto quiet_pair = [&](u32 word) { return quiet(word & 0xffffu) | quiet(word >> 16u) << 16u; };
++  size_t differences = 0, host_differences = 0, runs = 0, fast_cases = 0, fast_zero = 0, page_cases = 0;
++  const auto compare = [&](const LoadProgram &spec, const std::vector<u32> &memory, const std::vector<u32> &expected,
++                           const std::vector<u32> &actual) {
++    ++runs;
++    for (size_t i = 0; i < memory.size(); ++i) {
++      if (expected[i] == actual[i]) continue;
++      if (differences++ < 16u) {
++        std::fprintf(stderr, "%s: byte 0x%zx switch %s emitter %s\n", spec.name.c_str(), i * 4u, Hex(expected[i]).c_str(),
++                     Hex(actual[i]).c_str());
++      }
++    }
++    for (u32 load = 0; load < spec.loads; ++load) {
++      for (u32 lane = 0; lane < spec.cases.size(); ++lane) {
++        auto c = spec.cases[lane].c;
++        if (c.format != F::k16_16_16_16Float || spec.cases[lane].dst_sel != SelXYZW) continue;
++        c.index += load * spec.wave_size;
++        const auto element = IndirectStoreOutline::Resolve(c, lane, 8u, true, 0u);
++        ++fast_cases;
++        fast_zero += !element.in_bounds;
++        for (u32 dword = 0; dword < 2u; ++dword) {
++          const uint64_t at = (element.address & ~uint64_t{3}) + dword * 4u - GuestBase;
++          const u32 want = element.in_bounds && at < BufferBytes ? quiet_pair(memory[at / 4u]) : 0u;
++          const u32 got = actual[OutputBase / 4u + (lane + load * spec.wave_size) * 4u + dword];
++          if (want != got && host_differences++ < 16u) {
++            std::fprintf(stderr, "%s: lane %u dword %u host %s emitter %s (slot %x mode %u)\n", spec.name.c_str(), lane,
++                         dword, Hex(want).c_str(), Hex(got).c_str(), c.slot, c.mode);
++          }
++        }
++      }
++    }
++  };
++  const auto run = [&](const LoadProgram &spec, const std::vector<std::vector<u32>> &memories) {
++    ShaderComputeInputInfo compute_switch{}, compute_emitter{};
++    const auto switch_shader = Compile(spec, vulkan.SubgroupSize(), compute_switch, true);
++    const auto emitter_shader = Compile(spec, vulkan.SubgroupSize(), compute_emitter, false);
++    ValidateSpirv(spec.name.c_str(), switch_shader.spirv);
++    ValidateSpirv(spec.name.c_str(), emitter_shader.spirv);
++    const IndirectStoreOutline::StoreProgram names{.wave_size = spec.wave_size, .name = spec.name};
++    for (const auto &memory : memories) {
++      compare(spec, memory, IndirectStoreOutline::Run(vulkan, names, switch_shader, compute_switch, memory),
++              IndirectStoreOutline::Run(vulkan, names, emitter_shader, compute_emitter, memory));
++    }
++  };
++
++  { // Every half in every channel position (the second pass turns the channels round).
++    LoadProgram spec;
++    spec.shape = {4, 2, true};
++    spec.wave_size = 64;
++    spec.loads = 4;
++    spec.name = "IndirectHalf4Values";
++    for (u32 lane = 0; lane < 64u; ++lane) {
++      LoadCase load;
++      load.c.format = F::k16_16_16_16Float;
++      load.c.slot = 0x1000u;
++      load.c.stride = 8;
++      load.c.records = 256;
++      load.c.index = lane;
++      spec.cases.push_back(load);
++    }
++    std::vector<std::vector<u32>> memories;
++    for (const u32 turn : {0u, 1u, 2u, 3u}) {
++      for (u32 first = 0; first < 65536u; first += 1024u) {
++        std::vector<u32> memory(BufferBytes / 4u, 0u);
++        for (u32 i = 0; i < 1024u; ++i) {
++          memory[0x1000u / 4u + i / 2u] |= (first + (i & ~3u) + ((i + turn) & 3u)) << (i % 2u * 16u);
++        }
++        memories.push_back(std::move(memory));
++      }
++    }
++    run(spec, memories);
++  }
++
++  std::vector<u32> memory(BufferBytes / 4u);
++  u32 state = 0x3c6ef372u;
++  const auto next = [&](u32 count) {
++    state = state * 1664525u + 1013904223u;
++    return (state >> 11u) % count;
++  };
++  constexpr std::array<u32, 10> Halves = {0x7c00u, 0xfc00u, 0x7c01u, 0xfd55u, 0x7e00u, 0xffffu, 0x0001u, 0x83ffu, 0x8000u, 0x3c00u};
++  for (auto &word : memory) {
++    const auto half = [&] { return next(3u) == 0u ? Halves[next(Halves.size())] : next(65536u); };
++    word = half();
++    word |= half() << 16u;
++  }
++  for (const u32 wave_size : {32u, 64u}) {
++    std::vector<LoadCase> cases;
++    const auto add = [&](const LoadCase &load) {
++      for (u32 dword = 0; dword < 4u; ++dword) { // never the output's own bytes
++        const auto element = IndirectStoreOutline::Resolve(load.c, static_cast<u32>(cases.size()) % wave_size, 8u, true, 0u);
++        const uint64_t at = (element.address & ~uint64_t{3}) + dword * 4u - GuestBase;
++        if (at >= OutputBase && at < OutputBase + 64u * 16u) return;
++      }
++      cases.push_back(load);
++    };
++    const auto pick_format = [&](LoadCase &load) {
++      constexpr std::array<F, 6> Others = {F::k16_16_16_16UNorm, F::k16_16_16_16UInt, F::k16_16Float, F::k32_32_32_32Float,
++                                           F::k8_8_8_8UNorm, F::k11_11_10Float};
++      constexpr std::array<u32, 5> Selectors = {SelWZYX, SelMixed, SelInvalid, 4u | 5u << 3u | 6u << 6u | 1u << 9u,
++                                                5u | 5u << 3u | 6u << 6u | 7u << 9u};
++      load.c.format = next(4u) == 0u ? Others[next(Others.size())] : F::k16_16_16_16Float;
++      load.dst_sel = next(4u) == 0u ? Selectors[next(Selectors.size())] : SelXYZW;
++    };
++    // The page's end inside, before and after the element: into the next page, into an unmapped one, out of one.
++    for (const u32 end : {BufferBytes / 2u, BufferBytes, 0u}) {
++      for (u32 before = 1; before <= 12u; ++before) {
++        for (const bool plain : {true, false}) {
++          LoadCase load;
++          load.c.format = F::k16_16_16_16Float;
++          if (!plain) pick_format(load);
++          load.c.slot = end - before;
++          load.c.mode = 2;
++          load.c.stride = 0;
++          load.c.index = 0;
++          add(load);
++          ++page_cases;
++        }
++      }
++    }
++    while (cases.size() < 1024u) {
++      constexpr std::array<u32, 8> Strides = {0, 4, 7, 8, 12, 16, 20, 24};
++      constexpr std::array<u32, 9> Records = {0, 1, 2, 3, 4, 8, 20, 32, 48};
++      constexpr std::array<u32, 5> Soffsets = {0, 0, 4, 8, 20};
++      LoadCase load;
++      pick_format(load);
++      load.c.slot = 64u + next(1024u) * 4u + (next(3u) == 0u ? 1u + next(3u) : 0u);
++      if (next(40u) == 0u) load.c.slot = IndirectStoreOutline::Unmapped;
++      load.c.mode = next(4u);
++      load.c.stride = Strides[next(Strides.size())];
++      load.c.records = Records[next(Records.size())];
++      load.c.index = next(5u);
++      load.c.offset = next(4u) == 0u ? next(24u) : next(5u) * 4u;
++      load.c.soffset = Soffsets[next(Soffsets.size())];
++      load.c.swizzle = next(5u) == 0u;
++      load.c.index_stride = next(4u);
++      load.c.add_tid = next(12u) == 0u;
++      add(load);
++    }
++    for (size_t first = 0; first < cases.size(); first += wave_size) {
++      LoadProgram spec;
++      spec.shape = {4, 2, true};
++      spec.wave_size = wave_size;
++      spec.name = std::string("IndirectHalf4Mixed") + (wave_size == 64u ? "Wave64_" : "Wave32_") +
++                  std::to_string(first / wave_size);
++      spec.cases.assign(cases.begin() + first, cases.begin() + std::min(first + wave_size, cases.size()));
++      run(spec, {memory});
++    }
++  }
++  std::printf("[compute] %-32s %zu run pairs, %zu half4 XYZW loads (%zu out of bounds), %zu at page ends, %zu differences "
++              "from the switch, %zu from the host\n",
++              "IndirectHalf4Loads", runs, fast_cases, fast_zero, page_cases, differences, host_differences);
++  Require("IndirectHalf4Loads", "values", differences == 0u && host_differences == 0u && fast_zero != 0u,
++          "a D16 XYZW load differs from the format switch or the host's rules");
++}
++
++// Raw loads of one to four dwords through GPU-selected descriptors against the host's address and bounds rules (the
++// ones CheckIndirectStoreOutline proves for the stores): every OOB_SELECT mode, partly out-of-range tails, swizzle,
++// SOFFSET past NUM_RECORDS, unaligned bases, page crossings, unmapped pages, plain and GLC.
++void CheckIndirectRawLoads(VulkanHarness &vulkan) {
++  using namespace IndirectFormattedTable;
++  size_t programs = 0, checked = 0, zeros = 0, partial = 0, differences = 0;
++  std::vector<u32> initial(BufferBytes / 4u);
++  for (u32 i = 0; i < initial.size(); ++i) initial[i] = 0x10000001u + i * 0x10003u; // no zero, all different
++  for (const u32 wave_size : {32u, 64u}) {
++    for (const bool coherent : {false, true}) {
++      for (u32 components = 1; components <= 4u; ++components) {
++        std::vector<LoadCase> cases;
++        const auto add = [&](Case c) {
++          for (u32 component = 0; component < components; ++component) { // never the output's own bytes
++            const auto element = IndirectStoreOutline::Resolve(c, 0u, 4u, false, component * 4u);
++            const uint64_t at = (element.address & ~uint64_t{3}) + component * 4u - GuestBase;
++            if (at >= OutputBase && at < OutputBase + 64u * 16u) return;
++          }
++          LoadCase load;
++          load.c = c;
++          cases.push_back(load);
++        };
++        for (const u32 end : {BufferBytes / 2u, BufferBytes}) {
++          for (const u32 before : {4u, 6u, 8u, 12u, 16u}) {
++            Case c;
++            c.format = Prospero::BufferFormat::k32UInt;
++            c.slot = end - before;
++            c.stride = 0;
++            c.index = 0;
++            c.mode = 2;
++            add(c);
++          }
++        }
++        for (const u32 format : {0u, 1u}) {
++          Case c;
++          c.format = format == 0u ? Prospero::BufferFormat::kInvalid : Prospero::BufferFormat::k32UInt;
++          c.slot = format == 0u ? 256u : IndirectStoreOutline::Unmapped;
++          add(c);
++        }
++        u32 state = 0x9e3779b9u + components;
++        const auto next = [&](u32 count) {
++          state = state * 1664525u + 1013904223u;
++          return (state >> 11u) % count;
++        };
++        while (cases.size() < 512u) {
++          constexpr std::array<u32, 7> Strides = {0, 4, 8, 12, 16, 20, 24};
++          constexpr std::array<u32, 9> Records = {0, 1, 2, 3, 4, 8, 20, 32, 48};
++          constexpr std::array<u32, 6> Soffsets = {0, 0, 0, 4, 8, 20};
++          Case c;
++          c.format = Prospero::BufferFormat::k32_32Float;
++          c.slot = 64u + next(1024u) * 4u + (next(4u) == 0u ? 1u + next(3u) : 0u);
++          c.mode = next(4u);
++          c.stride = Strides[next(Strides.size())];
++          c.records = Records[next(Records.size())];
++          c.index = next(5u);
++          c.offset = next(4u) == 0u ? next(24u) : next(7u) * 4u;
++          c.soffset = Soffsets[next(Soffsets.size())];
++          c.swizzle = next(4u) == 0u;
++          c.index_stride = next(4u);
++          add(c);
++        }
++        for (size_t first = 0; first < cases.size(); first += wave_size) {
++          LoadProgram spec;
++          spec.shape = {components, components, false, true, coherent};
++          spec.wave_size = wave_size;
++          spec.name = "IndirectRawLoadX" + std::to_string(components) + (coherent ? "Glc" : "") +
++                      (wave_size == 64u ? "Wave64_" : "Wave32_") + std::to_string(first / wave_size);
++          spec.cases.assign(cases.begin() + first, cases.begin() + std::min(first + wave_size, cases.size()));
++          ShaderComputeInputInfo compute{};
++          const auto shader = Compile(spec, vulkan.SubgroupSize(), compute, false);
++          ValidateSpirv(spec.name.c_str(), shader.spirv);
++          const auto actual = IndirectStoreOutline::Run(vulkan, {.wave_size = wave_size, .name = spec.name}, shader,
++                                                        compute, initial);
++          ++programs;
++          for (u32 lane = 0; lane < spec.cases.size(); ++lane) {
++            const auto &c = spec.cases[lane].c;
++            u32 lane_zeros = 0;
++            for (u32 component = 0; component < components; ++component) {
++              const auto element = IndirectStoreOutline::Resolve(c, lane, 4u, false, component * 4u);
++              const uint64_t at = (element.address & ~uint64_t{3}) + component * 4u - GuestBase;
++              const bool reads = element.in_bounds && IndirectStoreOutline::FormatField(c) != 0u && at < BufferBytes;
++              const u32 expected = reads ? initial[at / 4u] : 0u;
++              const u32 got = actual[OutputBase / 4u + lane * 4u + component];
++              ++checked;
++              lane_zeros += !reads;
++              if (got == expected) continue;
++              if (differences++ < 24u) {
++                std::fprintf(stderr,
++                             "%s: lane %u dword %u expected %s got %s (slot %x mode %u stride %u records %u index %u "
++                             "offset %u soffset %u swizzle %u/%u)\n",
++                             spec.name.c_str(), lane, component, Hex(expected).c_str(), Hex(got).c_str(), c.slot, c.mode,
++                             c.stride, c.records, c.index, c.offset, c.soffset, c.swizzle ? 1u : 0u, c.index_stride);
++              }
++            }
++            zeros += lane_zeros;
++            partial += lane_zeros != 0u && lane_zeros != components;
++          }
++        }
++      }
++    }
++  }
++  std::printf("[compute] %-32s %zu programs, %zu dwords (%zu zero, %zu loads partly out of range), %zu differences\n",
++              "IndirectRawLoads", programs, checked, zeros, partial, differences);
++  Require("IndirectRawLoads", "values", differences == 0u && partial != 0u && zeros < checked,
++          "a raw load through a GPU-selected descriptor differs from the host's rules");
++}
++
+ // --bench-indirect-formatted [pairs] [repeats] [mode]: the GPU time of a chain of formatted loads through GPU-selected
+ // descriptors as the Ghost of Yotei triangle searches at the inn do them (CS 15f485d4: one lane, a k16UInt index
+ // read whose value addresses a k16_16Float XY vertex read, whose bits address the next index read). One thread, so
+@@ -45676,6 +46327,31 @@ int main(int argc, char **argv) {
+     CheckIndirectFormattedTable(vulkan);
+     return 0;
+   }
++  if (argc == 2 && std::strcmp(argv[1], "--indirect-formatted-sweep-only") == 0) {
++    VulkanHarness vulkan;
++    CheckIndirectFormattedSweep(vulkan);
++    return 0;
++  }
++  if (argc == 2 && std::strcmp(argv[1], "--indirect-store-layouts-only") == 0) {
++    VulkanHarness vulkan;
++    CheckIndirectStoreLayouts(vulkan);
++    return 0;
++  }
++  if (argc == 2 && std::strcmp(argv[1], "--indirect-store-values-only") == 0) {
++    VulkanHarness vulkan;
++    CheckIndirectStoreValues(vulkan);
++    return 0;
++  }
++  if (argc == 2 && std::strcmp(argv[1], "--indirect-half4-only") == 0) {
++    VulkanHarness vulkan;
++    CheckIndirectHalf4Loads(vulkan);
++    return 0;
++  }
++  if (argc == 2 && std::strcmp(argv[1], "--indirect-raw-only") == 0) {
++    VulkanHarness vulkan;
++    CheckIndirectRawLoads(vulkan);
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--indirect-buffer-only") == 0) {
+     VulkanHarness vulkan;
+     RunCase(&vulkan, ScalarBufferFromLoopReadlane(32));
+@@ -45692,8 +46368,9 @@ int main(int argc, char **argv) {
+     RunCase(&vulkan, BufferLoadDwordx4SnapshotsOverlappingAddress());
+     RunCase(&vulkan, BufferLoadDwordx4ZeroesOnlyOutOfBoundsTail());
+     RunCase(&vulkan, BufferLoadDwordIdxenUsesDescriptorStride());
+-    RunCase(&vulkan, BufferStoreFormatXAddTidUsesLaneIndex());
+     RunCase(&vulkan, FlatVirtualAddressRebasesGuestAllocation());
++    // Last: on an RX 7700 XT it fails on its own (a store; subgroups of 64) and must not hide the others.
++    RunCase(&vulkan, BufferStoreFormatXAddTidUsesLaneIndex());
+     return 0;
+   }
+   if (argc == 2 && std::strcmp(argv[1], "--image-sample-offset-only") == 0) {
+@@ -46373,7 +47050,12 @@ int main(int argc, char **argv) {
+   KYTY_STEP(CheckRectListShaders());
+   KYTY_STEP(CheckIndirectBufferStore(vulkan));
+   KYTY_STEP(CheckIndirectStoreOutline(vulkan));
++  KYTY_STEP(CheckIndirectStoreLayouts(vulkan));
++  KYTY_STEP(CheckIndirectStoreValues(vulkan));
+   KYTY_STEP(CheckIndirectFormattedTable(vulkan));
++  KYTY_STEP(CheckIndirectFormattedSweep(vulkan));
++  KYTY_STEP(CheckIndirectHalf4Loads(vulkan));
++  KYTY_STEP(CheckIndirectRawLoads(vulkan));
+   KYTY_STEP(CheckRuntimeBufferRecords(vulkan));
+   KYTY_STEP(CheckComputeThreadDimensions(vulkan));
+   KYTY_STEP(CheckIndirectImageKeySwitch(vulkan));

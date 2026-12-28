@@ -1,0 +1,59 @@
+d30c115f build: support clang from llvm-mingw on Windows
+0425e6a7 build: wmain entry and cpuinfo max for llvm-mingw
+44e285bd Compile large compute pipelines beside the game on AMD (KYTY_COMPUTE_ASYNC_WORDS)
+0b423b17 AMD: compact indirect loads in emitted shaders
+0e9bef34 AMD: compact raw loads (replaces the first draft)
+4287e2d4 AMD: compile pipelines of 60000+ SPIR-V words beside the game
+08b80a6a AMD: background compile really from 40000 words, short wait for cached pipelines; live touch command
+acdcb1ff AMD: small formatted stores through GPU-selected descriptors; own shader revision
+6e404022 Live touch: chained swipes keep the same finger
+505c3446 AMD: exact 2-bit unorm components in compact formatted loads
+63dfff2b build: ThinLTO for llvm-mingw (KYTY_ENABLE_THINLTO)
+4d81f1cc New shader revision for the 2-bit fix
+6248679f AMD: half4 loads through GPU-selected descriptors skip the compact loop (KYTY_SPIRV_COMPACT_FAST)
+b55ef8b0 AMD: half4 loads skip the compact loop (the last commit held only the declaration)
+8bb052e8 Shader cache key: also KYTY_SPIRV_COMPACT_FAST and KYTY_PERF_IR_DOM_LOADS
+ff52873b build: profile-guided modes for llvm-mingw
+931d5b57 Shader precompile: a normal quit on Windows no longer leaves crash suspects
+55f44a02 PM4: go on at the next intact packet after one the guest overwrote
+658aa39d Suspend points: more than one may be unfinished on the GPU (KYTY_SUSPEND_POINT_DEPTH, default 1); live switches vblank_hz and submit_every
+5ad8ff33 Submission batching: KYTY_SUBMIT_AHEAD keeps submissions queued instead of waiting for an idle GPU (default 0)
+148b9c0e Live switches slice_coalesce and lane_trace (guest queue round trips)
+db23fc06 lane_trace: dump the first command lists of the late compute queues
+22d55977 priority_lane: the graphics stream makes way for the compute queues the game waits for
+054526c8 page_split: a game thread's plain access beside GPU-written bytes no longer waits for the GPU
+b853ed8a page_split: only pages a game thread waited for
+6d8366a9 page_split: VEX loads, 32-byte moves, small and extending moves
+977e93b3 AMD: half-float conversions and arithmetic in hardware, checked over all inputs on the RX 7700 XT
+848c769c shaderEnv: sorted
+4941d279 AMD: no NaN re-encoding after half conversions; hardware halves in modules with f64
+16c5f9d6 compact loads: FORMAT 0 and k8UNorm as their own cases; submit_every down to 8
+0ccc930b compact loads: drop the FORMAT 0 and k8UNorm cases (slower on the RX 7700 XT: c979f9f4, e10e9cb1, 26% more code)
+0cb7d226 AMD: probe and lighting shaders 32 lanes wide; the title shows game frames, not presents
+f2fcef4a AMD: per-shader lists for hardware halves and the half4 page memo; 32-wide only 0818af11
+97847a81 Trace: split the cost of each new shader permutation (KYTY_TRACE_VARIANTS)
+ce7a5993 FSR frame generation: count prepared and presented frames separately, so a frame prepared before the previous present is not lost
+705e0771 Trace: time the end of a new permutation too
+65f4beef Buffer stderr on Windows: a log line cost the GPU thread about 5 ms
+eac14c3e Large compute shaders: no sleep when the pipeline is ready at once, and no log lines for it
+7c57236e Hand every stored shader to AMD's driver once in the background
+b2dd2ae7 AMD: raw x2..x4 loads through GPU-selected descriptors read their dwords together
+e855e696 AMD: read a formatted element's dwords once, before the channel loop
+e0d07988 New shader revision for the element reads
+ad707943 Revert "New shader revision for the element reads"
+c720f459 Revert "AMD: read a formatted element's dwords once, before the channel loop"
+2e449d43 Revert "AMD: raw x2..x4 loads through GPU-selected descriptors read their dwords together"
+99b0ef93 Frame generation: reset its history at camera cuts
+939d25eb Frame generation: hand motion vectors over in pixels, not screen fractions
+12691c1a Texture clean-up: keep recently used textures longer, free fewer per run
+5c26ebe7 Buffer uploads: never wait for the staging ring inside the tracker callback
+4460102d Revert "Buffer uploads: never wait for the staging ring inside the tracker callback"
+395b7085 Frame generation: switch to compare the old vector scale
+55689d93 Frame generation: leave the black film bars of cutscenes out of generated pictures
+4ce6199b Frame generation: hand over the picture from before the game draws its text
+cb378fe3 Loading screen until the first real picture, a small sign during later black waits
+f32c3a5b Frame generation: take the text-free picture only at the output size
+169409f4 Black picture check: log and trace
+a463d549 Draw the loading sign when nothing else is shown
+cf281ffc AMD: byte and short stores through GPU-selected descriptors as plain stores, not atomic AND/OR (KYTY_SPIRV_BYTE_STORES=0: as before)
+c2381b6a Edge smoothing on the finished picture, before the text (KYTY_EDGE_SMOOTH / live edge_smooth, off by default)

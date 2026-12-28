@@ -1,0 +1,23 @@
+name: Problem report
+description: There is no release yet. This form is for people who build it themselves.
+body:
+  - type: markdown
+    attributes:
+      value: Never attach game files, dumps or saves.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and where in the game?
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: Graphics card, driver version, processor and RAM
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Last part of the newest log from the logs folder
+      render: text

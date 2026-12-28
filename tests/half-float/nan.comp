@@ -1,0 +1,37 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions=["SPV_KHR_float_controls"], capabilities=[4467], 4462, 16);
+spirv_execution_mode(extensions=["SPV_KHR_float_controls"], capabilities=[4466], 4461, 16);
+spirv_instruction(set="GLSL.std.450", id=79) f16vec2 nmin2(f16vec2 a, f16vec2 b);
+spirv_instruction(set="GLSL.std.450", id=80) f16vec2 nmax2(f16vec2 a, f16vec2 b);
+layout(local_size_x=64) in;
+layout(set=0,binding=0) buffer O { uint n[32]; uint ex[32]; };
+layout(push_constant) uniform P { uint base; uint k; };
+uint f2h(float v){ uint b=floatBitsToUint(v), s=(b>>16)&0x8000u, m=b&0x7fffffffu; uint r;
+ if(m>0x7f800000u) r=0x7e00u|((m>>13)&0x3ffu); else if(m>=0x477ff000u) r=0x7c00u;
+ else if(m>=0x38800000u) r=((m-0x38000000u)+0xfffu+((m>>13)&1u))>>13;
+ else r=uint(roundEven(uintBitsToFloat(m)*16777216.0)); return s|r; }
+float h2f(uint b){ uint h=b&0xffffu, s=(h&0x8000u)<<16, e=(h>>10)&31u, m=h&0x3ffu;
+ if(e==0u) return uintBitsToFloat(s|floatBitsToUint(float(m)*5.9604644775390625e-8)); if(e==31u) return uintBitsToFloat(s|0x7f800000u|(m<<13)); return uintBitsToFloat(s|((e+112u)<<23)|(m<<13)); }
+bool hn(uint h){return (h&0x7fffu)>0x7c00u;} bool fn(uint f){return (f&0x7fffffffu)>0x7f800000u;}
+void hit(uint i,uint x){ atomicAdd(n[i],1u); atomicMin(ex[i],x); }
+uint flushz(uint b){ return (b&0x7f800000u)==0u ? b&0x80000000u : b; }
+void ne(uint i,uint x,float a,float b){ uint p=floatBitsToUint(a),q=floatBitsToUint(b); if(p!=q && !(fn(p)&&fn(q))) hit(i,x); }
+void main(){
+ uint x=base+gl_GlobalInvocationID.x; float f=uintBitsToFloat(x);
+ // 0: f32 -> f16
+ uint pk=packFloat2x16(f16vec2(vec2(f,uintBitsToFloat(k))));
+ if(!fn(x) && (pk&0xffffu)!=f2h(f)) hit(0,x);
+ if(fn(x) && !hn(pk)) hit(1,x);
+ // 2: f16 -> f32, low and high
+ f16vec2 h=unpackFloat2x16(x); vec2 w=vec2(h);
+ if(!hn(x) && floatBitsToUint(w.x)!=floatBitsToUint(h2f(x))) hit(2,x);
+ if(!hn(x>>16) && floatBitsToUint(w.y)!=floatBitsToUint(h2f(x>>16))) hit(3,x);
+ uint r=pk&0xffffu,e=f2h(f);
+ if(fn(x)&&r!=e) hit(4,x);
+ uint b0=floatBitsToUint(w.x),e0=floatBitsToUint(h2f(x)); 
+ if(hn(x)&&b0!=e0) hit(5,x);
+ if(hn(x)&&b0!=(e0|0x400000u)) hit(6,x);
+ if(hn(x>>16)&&floatBitsToUint(w.y)!=(floatBitsToUint(h2f(x>>16))|0x400000u)) hit(7,x);
+}

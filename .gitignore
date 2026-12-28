@@ -1,0 +1,18 @@
+# never commit the game or anything made from it
+/engine-src/
+/engine-build/
+/build/
+/logs/
+_PipelineCache/
+_SaveData/
+PPSA*/
+*.bin
+*.spv
+*.self
+*.elf
+*.prx
+*.sprx
+*.pkg
+*.exe
+*.dll
+*.log
